@@ -1,7 +1,7 @@
 # DynamicWeather – Third‑Party API
 
 This mod exposes a small public API so other Railroader mods can:
-- Read current weather + temperature
+- Read current weather, temperature, season, and day‑of‑year
 - Subscribe to weather/temperature change events
 - (Host only) request an immediate weather change
 
@@ -9,7 +9,7 @@ The API lives in the `DynamicWeather` assembly.
 
 ## Stability / Versioning
 
-- `DynamicWeatherAPI.ApiVersion` is the compatibility number for this API surface.
+- `DynamicWeatherAPI.ApiVersion` is the compatibility number for this API surface (**current value: `3`** — includes season helpers and forecast temperature on snapshots).
 - New members may be added over time.
 - Existing members should remain source/binary compatible where possible.
 
@@ -22,16 +22,18 @@ Main entry point: `DynamicWeatherAPI`
 ### Properties
 
 - `int DynamicWeatherAPI.ApiVersion`
-- `string DynamicWeatherAPI.ModVersion`
-- `bool DynamicWeatherAPI.IsInitialized`
+- `string DynamicWeatherAPI.ModVersion` — assembly version string (or `"unknown"` on failure)
+- `bool DynamicWeatherAPI.IsInitialized` — `Main.config` is non‑null
 - `bool DynamicWeatherAPI.IsGameStarted`
 - `bool DynamicWeatherAPI.IsHost`
 - `int DynamicWeatherAPI.CurrentWeatherId`  
-  The mod’s current/desired weather id.
+  The mod’s stored/planned weather id (`Main.config.CurrentWeather`) when config is loaded; otherwise falls back to `TimeWeather.WeatherId`. May differ from applied id in edge cases (e.g. storms).
 - `int DynamicWeatherAPI.AppliedWeatherId`  
-  The actual in‑game id applied to `TimeWeather.WeatherId`.
-- `float DynamicWeatherAPI.CurrentTemperatureF`
-- `bool DynamicWeatherAPI.CanUseSnow`
+  The id actually applied in‑game: `TimeWeather.WeatherId`.
+- `float DynamicWeatherAPI.CurrentTemperatureF`  
+  Host‑computed temperature in °F. May be **`float.NaN`** if unavailable or the mod isn’t ready.
+- `bool DynamicWeatherAPI.CanUseSnow`  
+  Whether snow is allowed (e.g. LegosWinterWonderland present and enabled).
 
 ### Events
 
@@ -39,6 +41,7 @@ Main entry point: `DynamicWeatherAPI`
 - `event EventHandler<TemperatureChangedEventArgs> DynamicWeatherAPI.TemperatureChanged`
 
 Event args:
+
 - `WeatherChangedEventArgs`
   - `PreviousWeatherId`, `CurrentWeatherId`, `AppliedWeatherId`
   - `TimestampSeconds` (game time seconds)
@@ -50,17 +53,30 @@ Event args:
 
 ### Methods
 
-- `bool DynamicWeatherAPI.TryRequestWeatherChange(int weatherId, string reason = null)`
-  - Host-only.
-  - Returns `false` on clients or if the mod isn’t ready.
-  - The mod will still apply its own constraints (temperature constraints, snow availability, etc.).
+- `string DynamicWeatherAPI.GetSeasonName()`  
+  Returns one of **`Winter`**, **`Spring`**, **`Summer`**, **`Autumn`** from the mod’s season model (uses `Main.gameDateTime` / `TimeWeather.Now` and `Main.config`). If config is null, returns **`Spring`**.
 
-- `IReadOnlyList<ForecastEntry> DynamicWeatherAPI.GetForecastSnapshot()`
-  - Returns a copy of the forecast entries (weather id + confidence + optional projected temp).
+- `int DynamicWeatherAPI.GetCurrentDayOfYear()`  
+  **0‑based** day index within the configured in‑game year (after season offset / hemisphere). Returns **`0`** if config is null or on error.
+
+- `bool DynamicWeatherAPI.TryRequestWeatherChange(int weatherId, string reason = null)`  
+  Host‑only. Returns `false` on clients or if the mod isn’t ready.  
+  The mod still applies its own constraints (temperature rules, snow availability, etc.).
+
+- `IReadOnlyList<ForecastEntry> DynamicWeatherAPI.GetForecastSnapshot()`  
+  Read‑only copy of forecast slots: weather id, confidence, optional projected temperature.
+
+### Types
+
+- `ForecastEntry` (readonly struct)
+  - `int WeatherId`
+  - `int Confidence`
+  - `float? TempF` — projected temperature in °F when present
 
 ## Weather IDs
 
 Typical IDs used by this mod:
+
 - `0` Clear
 - `1` Partly Clear
 - `2` Partly Cloudy
@@ -84,6 +100,11 @@ public class MyMod
     {
         Debug.Log($"DynamicWeather API v{DynamicWeatherAPI.ApiVersion}, mod {DynamicWeatherAPI.ModVersion}");
 
+        if (DynamicWeatherAPI.ApiVersion >= 3)
+        {
+            Debug.Log($"Season={DynamicWeatherAPI.GetSeasonName()}, dayOfYear={DynamicWeatherAPI.GetCurrentDayOfYear()}");
+        }
+
         DynamicWeatherAPI.WeatherChanged += (_, e) =>
         {
             Debug.Log($"Weather changed {e.PreviousWeatherId} -> {e.CurrentWeatherId} (applied {e.AppliedWeatherId}), source={e.Source}");
@@ -93,6 +114,13 @@ public class MyMod
         {
             Debug.Log($"Temp changed {e.PreviousTempF:0.0}F -> {e.CurrentTempF:0.0}F, source={e.Source}");
         };
+
+        var t = DynamicWeatherAPI.CurrentTemperatureF;
+        if (!float.IsNaN(t))
+            Debug.Log($"TempF={t:0.0}");
+
+        foreach (var row in DynamicWeatherAPI.GetForecastSnapshot())
+            Debug.Log($"Forecast: id={row.WeatherId} conf={row.Confidence} tempF={row.TempF}");
 
         // Host-only request
         if (DynamicWeatherAPI.IsHost)
@@ -131,6 +159,15 @@ public static class DynamicWeatherOptional
         var temp = (float)(tempProp?.GetValue(null) ?? float.NaN);
         Debug.Log($"TempF={temp}");
 
+        if (apiVersion >= 3)
+        {
+            var seasonMethod = apiType.GetMethod("GetSeasonName", Type.EmptyTypes);
+            var dayMethod = apiType.GetMethod("GetCurrentDayOfYear", Type.EmptyTypes);
+            var season = (string)(seasonMethod?.Invoke(null, null) ?? "");
+            var day = (int)(dayMethod?.Invoke(null, null) ?? 0);
+            Debug.Log($"Season={season}, dayOfYear={day}");
+        }
+
         // Calling methods
         var requestMethod = apiType.GetMethod("TryRequestWeatherChange");
         // bool TryRequestWeatherChange(int weatherId, string reason = null)
@@ -144,3 +181,4 @@ public static class DynamicWeatherOptional
 
 - Events are raised on both host and clients when they apply weather/temperature changes.
 - Don’t assume a specific cadence: in “Super Realistic Mode” the scheduler is intentionally irregular.
+- Prefer checking `ApiVersion >= 3` before relying on `GetSeasonName` / `GetCurrentDayOfYear` if your mod might run against older Dynamic Weather builds.
